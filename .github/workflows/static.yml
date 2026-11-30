@@ -33,20 +33,56 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p public/.well-known/acme-challenge
-          cp index.html public/index.html
-          printf 'acme-probe-ok\n' > public/.well-known/acme-challenge/probe
 
-      - name: Package public files including challenge directory
+          mkdir -p public/.well-known/acme-challenge
+
+          cp index.html public/index.html
+
+          printf 'normal-ok\n' \
+            > public/control.txt
+
+          printf 'well-known-ok\n' \
+            > public/.well-known/control.txt
+
+          printf 'acme-probe-ok\n' \
+            > public/.well-known/acme-challenge/probe
+
+      - name: Verify test files
         shell: bash
         run: |
+          set -euo pipefail
+
+          test "$(cat public/control.txt)" = "normal-ok"
+          test "$(cat public/.well-known/control.txt)" = "well-known-ok"
+          test "$(cat public/.well-known/acme-challenge/probe)" = "acme-probe-ok"
+
+          find public -type f -print
+
+      - name: Package public files including hidden directories
+        shell: bash
+        run: |
+          set -euo pipefail
+
           tar -C public -cf "$RUNNER_TEMP/artifact.tar" .
+
+          echo "Files included in the deployment:"
+          tar -tf "$RUNNER_TEMP/artifact.tar"
+
+          tar -tf "$RUNNER_TEMP/artifact.tar" \
+            | grep -Fx './control.txt'
+
+          tar -tf "$RUNNER_TEMP/artifact.tar" \
+            | grep -Fx './.well-known/control.txt'
+
+          tar -tf "$RUNNER_TEMP/artifact.tar" \
+            | grep -Fx './.well-known/acme-challenge/probe'
 
       - name: Upload Pages artifact
         uses: actions/upload-artifact@v4
         with:
           name: github-pages
           path: ${{ runner.temp }}/artifact.tar
+          if-no-files-found: error
           retention-days: 1
 
       - name: Deploy Pages
