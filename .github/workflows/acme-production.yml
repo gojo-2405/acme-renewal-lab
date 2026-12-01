@@ -1,0 +1,197 @@
+name: ACME DNS production - persistent state
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Daily at 03:17 UTC / 08:47 Asia/Kolkata. Renewal occurs only when due.
+    - cron: '17 3 * * *'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: acme-dns-production
+  cancel-in-progress: false
+
+jobs:
+  production:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    env:
+      ACME_EMAIL: ${{ vars.ACME_EMAIL }}
+      ACME_DOMAIN: ${{ vars.ACME_DOMAIN }}
+      # Stable paths are necessary: Certbot records absolute paths in renewal config.
+      ACME_HOME: /tmp/acme-renewal-lab-production
+      ACME_SERVER: https://acme-v02.api.letsencrypt.org/directory
+      STATE_FILE: .acme-state/production.tar.gz.gpg
+      TRIGGER_EVENT: ${{ github.event_name }}
+
+    steps:
+      - name: Checkout latest main including saved encrypted state
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Validate configuration
+        shell: bash
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          ACME_STATE_PASSPHRASE: ${{ secrets.ACME_STATE_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          test -n "$ACME_EMAIL" || { echo 'Missing ACME_EMAIL variable.'; exit 1; }
+          test -n "$ACME_DOMAIN" || { echo 'Missing ACME_DOMAIN variable.'; exit 1; }
+          test -n "$CLOUDFLARE_API_TOKEN" || { echo 'Missing Cloudflare secret.'; exit 1; }
+          test -n "$ACME_STATE_PASSPHRASE" || { echo 'Missing state passphrase.'; exit 1; }
+          command -v gpg
+          command -v openssl
+
+      - name: Install Certbot and Cloudflare plugin
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/acme-venv"
+          "$RUNNER_TEMP/acme-venv/bin/python" -m pip install certbot certbot-dns-cloudflare
+
+      - name: Restore encrypted state and recreate credentials
+        shell: bash
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          ACME_STATE_PASSPHRASE: ${{ secrets.ACME_STATE_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$ACME_HOME/config" "$ACME_HOME/work" "$ACME_HOME/logs"
+          export GNUPGHOME="$RUNNER_TEMP/acme-gnupg"
+          mkdir -p "$GNUPGHOME"
+          chmod 700 "$GNUPGHOME"
+
+          if [[ -f "$STATE_FILE" ]]; then
+            printf '%s\n' "$ACME_STATE_PASSPHRASE" | gpg \
+              --batch --yes --pinentry-mode loopback --passphrase-fd 0 \
+              --output "$RUNNER_TEMP/acme-restored.tar.gz" --decrypt "$STATE_FILE"
+            tar -xzf "$RUNNER_TEMP/acme-restored.tar.gz" -C "$ACME_HOME"
+            test -s "$ACME_HOME/config/renewal/acme-lab.conf"
+            test -s "$ACME_HOME/config/live/acme-lab/cert.pem"
+            echo 'Restored existing production account and certificate state.'
+          else
+            if [[ "$TRIGGER_EVENT" != 'workflow_dispatch' ]]; then
+              echo 'Production state is missing. Run the first issuance manually; automatic bootstrap is disabled.'
+              exit 1
+            fi
+            echo 'No saved production state: first persistent issuance.'
+          fi
+
+          printf 'dns_cloudflare_api_token = %s\n' "$CLOUDFLARE_API_TOKEN" \
+            > "$ACME_HOME/cloudflare.ini"
+          chmod 600 "$ACME_HOME/cloudflare.ini"
+
+      - name: Issue initially or renew existing production certificate
+        id: certificate
+        shell: bash
+        run: |
+          set -euo pipefail
+          certbot="$RUNNER_TEMP/acme-venv/bin/certbot"
+          cert="$ACME_HOME/config/live/acme-lab/cert.pem"
+          common=(
+            --config-dir "$ACME_HOME/config"
+            --work-dir "$ACME_HOME/work"
+            --logs-dir "$ACME_HOME/logs"
+            --server "$ACME_SERVER"
+            --non-interactive
+          )
+
+          if [[ -s "$cert" ]]; then
+            # Changing the domain requires a deliberate new certificate configuration.
+            "$RUNNER_TEMP/acme-venv/bin/python" - <<'PY'
+          import os
+          from pathlib import Path
+          from cryptography import x509
+          path = Path(os.environ['ACME_HOME']) / 'config/live/acme-lab/cert.pem'
+          cert = x509.load_pem_x509_certificate(path.read_bytes())
+          names = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value.get_values_for_type(x509.DNSName)
+          if names != [os.environ['ACME_DOMAIN']]:
+              raise SystemExit('Saved certificate domain differs from ACME_DOMAIN. Stop and review configuration.')
+          PY
+            before=$(openssl x509 -in "$cert" -noout -serial)
+            "$certbot" renew "${common[@]}" --cert-name acme-lab \
+              --no-random-sleep-on-renew
+            after=$(openssl x509 -in "$cert" -noout -serial)
+            if [[ "$before" == "$after" ]]; then
+              echo 'result=not-due' >> "$GITHUB_OUTPUT"
+              echo 'Certificate restored successfully; renewal was not due.'
+            else
+              echo 'result=renewed' >> "$GITHUB_OUTPUT"
+              echo 'Staging certificate renewed successfully.'
+            fi
+          else
+            "$certbot" certonly "${common[@]}" --agree-tos --email "$ACME_EMAIL" \
+              --dns-cloudflare --dns-cloudflare-credentials "$ACME_HOME/cloudflare.ini" \
+              --dns-cloudflare-propagation-seconds 60 --cert-name acme-lab -d "$ACME_DOMAIN"
+            echo 'result=issued' >> "$GITHUB_OUTPUT"
+          fi
+
+          openssl x509 -in "$cert" -noout -checkend 0
+          openssl verify -purpose sslserver -verify_hostname "$ACME_DOMAIN" \
+            -untrusted "$ACME_HOME/config/live/acme-lab/chain.pem" "$cert"
+          cert_public=$(openssl x509 -in "$cert" -pubkey -noout | openssl pkey -pubin -outform DER | openssl dgst -sha256)
+          key_public=$(openssl pkey -in "$ACME_HOME/config/live/acme-lab/privkey.pem" -pubout -outform DER | openssl dgst -sha256)
+          [[ "$cert_public" == "$key_public" ]] || { echo 'Certificate/private-key mismatch.'; exit 1; }
+          openssl x509 -in "$cert" -noout -subject -issuer -dates -serial
+
+      - name: Encrypt updated account and certificate state
+        shell: bash
+        env:
+          ACME_STATE_PASSPHRASE: ${{ secrets.ACME_STATE_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p .acme-state
+          export GNUPGHOME="$RUNNER_TEMP/acme-gnupg"
+          # Archive the whole config directory to preserve live -> archive symlinks.
+          # Cloudflare credentials, logs, and the venv are outside this archive.
+          tar -czf "$RUNNER_TEMP/acme-state.tar.gz" -C "$ACME_HOME" config
+          printf '%s\n' "$ACME_STATE_PASSPHRASE" | gpg \
+            --batch --yes --pinentry-mode loopback --passphrase-fd 0 \
+            --symmetric --cipher-algo AES256 \
+            --output "$STATE_FILE" "$RUNNER_TEMP/acme-state.tar.gz"
+          test -s "$STATE_FILE"
+
+      - name: Save only encrypted state to repository
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- "$STATE_FILE"
+          # Never use git add . here: only the encrypted snapshot belongs in Git.
+          if ! git diff --cached --quiet; then
+            git commit -m 'Save encrypted ACME production state'
+            # Preserve unrelated main-branch updates; never force-push.
+            git pull --rebase origin main
+            git push origin HEAD:main
+          fi
+
+      - name: Write result summary
+        shell: bash
+        env:
+          CERT_RESULT: ${{ steps.certificate.outputs.result }}
+        run: |
+          {
+            echo '### ACME production result'
+            printf -- '- Domain: `%s`\n' "$ACME_DOMAIN"
+            printf -- '- Result: `%s`\n' "$CERT_RESULT"
+            echo '- Encrypted renewal state saved in the repository.'
+            echo '- Publicly trusted certificate issued/stored; no website deployment is configured.'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove temporary private material
+        if: always()
+        shell: bash
+        run: |
+          rm -rf -- /tmp/acme-renewal-lab-production
+          rm -f -- "$RUNNER_TEMP/acme-state.tar.gz" "$RUNNER_TEMP/acme-restored.tar.gz"
+          GNUPGHOME="$RUNNER_TEMP/acme-gnupg" gpgconf --kill gpg-agent || true
+          rm -rf -- "$RUNNER_TEMP/acme-gnupg"
