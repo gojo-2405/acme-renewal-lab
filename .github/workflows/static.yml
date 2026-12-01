@@ -1,90 +1,91 @@
-name: Deploy certificate lab
+name: ACME DNS staging test
 
 on:
-  push:
-    branches: ["main"]
   workflow_dispatch:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
-  group: pages
+  group: acme-dns-staging
   cancel-in-progress: false
 
 jobs:
-  deploy:
+  test-certificate:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+    env:
+      ACME_EMAIL: ${{ vars.ACME_EMAIL }}
+      ACME_DOMAIN: ${{ vars.ACME_DOMAIN }}
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Configure Pages
-        uses: actions/configure-pages@v5
-
-      - name: Prepare public test files
+      - name: Validate configuration
         shell: bash
         run: |
           set -euo pipefail
+          test -n "$ACME_EMAIL" || {
+            echo "Set the ACME_EMAIL repository variable."
+            exit 1
+          }
+          test -n "$ACME_DOMAIN" || {
+            echo "Set the ACME_DOMAIN repository variable."
+            exit 1
+          }
 
-          mkdir -p public/.well-known/acme-challenge
-
-          cp index.html public/index.html
-
-          printf 'normal-ok\n' \
-            > public/control.txt
-
-          printf 'well-known-ok\n' \
-            > public/.well-known/control.txt
-
-          printf 'acme-probe-ok\n' \
-            > public/.well-known/acme-challenge/probe
-
-      - name: Verify test files
+      - name: Install Certbot and Cloudflare plugin
         shell: bash
         run: |
           set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/acme-venv"
+          "$RUNNER_TEMP/acme-venv/bin/python" -m pip install \
+            certbot certbot-dns-cloudflare
 
-          test "$(cat public/control.txt)" = "normal-ok"
-          test "$(cat public/.well-known/control.txt)" = "well-known-ok"
-          test "$(cat public/.well-known/acme-challenge/probe)" = "acme-probe-ok"
+      - name: Prepare protected credentials file
+        shell: bash
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -n "$CLOUDFLARE_API_TOKEN" || {
+            echo "Set the CLOUDFLARE_API_TOKEN repository secret."
+            exit 1
+          }
 
-          find public -type f -print
+          umask 077
+          printf 'dns_cloudflare_api_token = %s\n' \
+            "$CLOUDFLARE_API_TOKEN" \
+            > "$RUNNER_TEMP/cloudflare.ini"
 
-      - name: Package public files including hidden directories
+      - name: Request staging certificate using DNS validation
         shell: bash
         run: |
           set -euo pipefail
+          "$RUNNER_TEMP/acme-venv/bin/certbot" certonly \
+            --staging \
+            --non-interactive \
+            --agree-tos \
+            --email "$ACME_EMAIL" \
+            --dns-cloudflare \
+            --dns-cloudflare-credentials "$RUNNER_TEMP/cloudflare.ini" \
+            --dns-cloudflare-propagation-seconds 60 \
+            --config-dir "$RUNNER_TEMP/letsencrypt/config" \
+            --work-dir "$RUNNER_TEMP/letsencrypt/work" \
+            --logs-dir "$RUNNER_TEMP/letsencrypt/logs" \
+            --cert-name acme-lab \
+            -d "$ACME_DOMAIN"
 
-          tar -C public -cf "$RUNNER_TEMP/artifact.tar" .
+      - name: Show public certificate details
+        shell: bash
+        run: |
+          set -euo pipefail
+          openssl x509 \
+            -in "$RUNNER_TEMP/letsencrypt/config/live/acme-lab/cert.pem" \
+            -noout -subject -issuer -dates
 
-          echo "Files included in the deployment:"
-          tar -tf "$RUNNER_TEMP/artifact.tar"
-
-          tar -tf "$RUNNER_TEMP/artifact.tar" \
-            | grep -Fx './control.txt'
-
-          tar -tf "$RUNNER_TEMP/artifact.tar" \
-            | grep -Fx './.well-known/control.txt'
-
-          tar -tf "$RUNNER_TEMP/artifact.tar" \
-            | grep -Fx './.well-known/acme-challenge/probe'
-
-      - name: Upload Pages artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: github-pages
-          path: ${{ runner.temp }}/artifact.tar
-          if-no-files-found: error
-          retention-days: 1
-
-      - name: Deploy Pages
-        id: deployment
-        uses: actions/deploy-pages@v4
+      - name: Remove temporary credentials and certificate material
+        if: always()
+        shell: bash
+        run: |
+          rm -f -- "$RUNNER_TEMP/cloudflare.ini"
+          rm -rf -- "$RUNNER_TEMP/letsencrypt"
